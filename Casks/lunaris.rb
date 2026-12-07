@@ -1,6 +1,6 @@
 cask "lunaris" do
-  version "0.0.6"
-  sha256 "abe20f8f7898425e13109463c45ee7a6823abb8d95382652ceb7c829534d4f62"
+  version "0.0.9"
+  sha256 "9f07d026732ce1d546222a99cf9a2f8725f4911b1bc74f40af7123480c92245b"
 
   url "https://github.com/LunarisApp/lunaris/releases/download/v#{version}/" \
       "Lunaris-desktop-#{version}-universal.dmg"
