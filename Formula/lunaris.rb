@@ -1,9 +1,9 @@
 class Lunaris < Formula
   desc "Native Lunaris control plane CLI and MCP server"
   homepage "https://lunaris.app/"
-  url "https://github.com/LunarisApp/lunaris/releases/download/v0.0.9/" \
-      "lunaris-cli-0.0.9-universal-apple-darwin.zip"
-  sha256 "078d96e4246fac5eec5b2989716d6a0da7267dfb9a3ef09fef36f494fe49c4f5"
+  url "https://github.com/LunarisApp/lunaris/releases/download/v0.0.10/" \
+      "lunaris-cli-0.0.10-universal-apple-darwin.zip"
+  sha256 "19cc5579d89fb706b30f335e2256868dd45f68b1d061155ba4cd5529524e0014"
   license "MIT"
 
   depends_on macos: :ventura
