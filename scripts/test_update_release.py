@@ -1,77 +1,128 @@
+"""Exercise the tap updater with signed, ad-hoc, and older release fixtures."""
+
+from contextlib import redirect_stdout
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-spec = importlib.util.spec_from_file_location("updater", Path(__file__).with_name("update-release.py"))
-updater = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(updater)
+SPEC = importlib.util.spec_from_file_location("update_release", Path(__file__).with_name("update-release.py"))
+UPDATER = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(UPDATER)
 
 
-class ReleaseUpdateTests(unittest.TestCase):
-    def test_signing_transitions_and_idempotency(self):
-        for path in updater.PACKAGES:
-            current = (updater.ROOT / path).read_text()
-            formula = path.startswith("Formula/")
-            signed = updater.render(current, "1.0.0", "a" * 64, False, formula)
-            self.assertNotIn("-adhoc", signed)
-            self.assertNotIn("caveats", signed)
-            adhoc = updater.render(signed, "1.0.1", "b" * 64, True, formula)
-            self.assertIn("-adhoc", adhoc)
-            self.assertIn("caveats", adhoc)
-            self.assertEqual(adhoc, updater.render(adhoc, "1.0.1", "b" * 64, True, formula))
-            with self.assertRaisesRegex(ValueError, "downgrade"):
-                updater.render(adhoc, "1.0.0", "b" * 64, True, formula)
+class UpdateReleaseTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.before = {
+            UPDATER.FORMULA: '''class Lunaris < Formula
+  url "https://github.com/LunarisApp/lunaris/releases/download/v0.0.9/" \\
+      "lunaris-cli-0.0.9-universal-apple-darwin.zip"
+  sha256 "''' + "a" * 64 + '''"
+  test do
+  end
+end
+''',
+            UPDATER.CASK: '''cask "lunaris" do
+  version "0.0.9"
+  sha256 "''' + "b" * 64 + '''"
 
-    def test_verify_both_artifacts_before_writing(self):
-        for corrupt in (False, True):
-            with self.subTest(corrupt=corrupt), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                originals = {}
-                for path in updater.PACKAGES:
-                    (root / path).parent.mkdir(exist_ok=True)
-                    originals[path] = (updater.ROOT / path).read_text()
-                    (root / path).write_text(originals[path])
-                names = [pattern.format(version="1.0.0", suffix="") for pattern in updater.PACKAGES.values()]
-                release = {"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False,
-                           "assets": [{"name": name} for name in names]}
+  url "https://github.com/LunarisApp/lunaris/releases/download/v#{version}/" \\
+      "Lunaris-desktop-#{version}-universal.dmg"
+  name "Lunaris"
+  app "Lunaris.app"
+end
+''',
+        }
+        for name, body in self.before.items():
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(body)
 
-                def gh(*args):
-                    if args[1] == "view":
-                        return json.dumps(release)
-                    destination = Path(args[args.index("--dir") + 1])
-                    digest = hashlib.sha256(b"artifact").hexdigest()
-                    for index, name in enumerate(names):
-                        (destination / name).write_bytes(b"bad" if corrupt and index == 1 else b"artifact")
-                    (destination / "SHA256SUMS").write_text("".join(f"{digest}  {name}\n" for name in names))
-                    return ""
+    def read(self, name):
+        return (self.root / name).read_text()
 
-                with patch.object(updater, "gh", gh):
-                    if corrupt:
-                        with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
-                            updater.update(root=root)
-                    else:
-                        updater.update(root=root)
-                for path, original in originals.items():
-                    content = (root / path).read_text()
-                    if corrupt:
-                        self.assertEqual(original, content)
-                    else:
-                        if path.startswith("Formula/"):
-                            self.assertIn("releases/download/v1.0.0/", content)
-                            self.assertIn("lunaris-cli-1.0.0-", content)
-                        else:
-                            self.assertIn('version "1.0.0"', content)
-                        self.assertNotIn("-adhoc", content)
+    def release(self, version="0.0.10", *, arm=True, intel=True, universal=False, corrupt=None, adhoc=False):
+        cli = f"lunaris-cli-{version}-universal-apple-darwin.zip"
+        apple = f"Lunaris-desktop-{version}-aarch64-apple-darwin.dmg"
+        mac_intel = f"Lunaris-desktop-{version}-x86_64-apple-darwin{'-adhoc' if adhoc else ''}.dmg"
+        old = f"Lunaris-desktop-{version}-universal.dmg"
+        names = [cli] + [name for present, name in ((arm, apple), (intel, mac_intel), (universal, old)) if present]
+        digests = {name: hashlib.sha256(name.encode()).hexdigest() for name in names}
 
-    def test_reject_draft_prerelease_and_invalid_tag(self):
-        for change in ({"isDraft": True}, {"isPrerelease": True}, {"tagName": "v1.0.0-rc.1"}):
-            release = {"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": [], **change}
-            with patch.object(updater, "gh", return_value=json.dumps(release)), self.assertRaises(ValueError):
-                updater.update()
+        def github(operation, action, *args):
+            self.assertEqual(operation, "release")
+            if action == "view":
+                return json.dumps(dict(tagName=f"v{version}", isDraft=False, isPrerelease=False,
+                                       assets=[{"name": name} for name in names]))
+            self.assertEqual(action, "download")
+            out = Path(args[args.index("--dir") + 1])
+            requested = {args[i + 1] for i, arg in enumerate(args) if arg == "--pattern"} - {"SHA256SUMS"}
+            for name in requested:
+                (out / name).write_bytes(b"corrupt" if name == corrupt else name.encode())
+            (out / "SHA256SUMS").write_text("\n".join(f"{digest}  {name}" for name, digest in digests.items()))
+            return ""
+
+        with patch.object(UPDATER, "gh", github), redirect_stdout(io.StringIO()):
+            UPDATER.update(f"v{version}", self.root)
+        return digests
+
+    def test_split_upgrade_and_repeat(self):
+        hashes = self.release(universal=True)
+        cli = self.read(UPDATER.FORMULA)
+        cask = self.read(UPDATER.CASK)
+        self.assertIn("lunaris-cli-0.0.10-universal-apple-darwin.zip", cli)
+        self.assertIn(hashes["lunaris-cli-0.0.10-universal-apple-darwin.zip"], cli)
+        self.assertIn('arch arm: "aarch64-apple-darwin", intel: "x86_64-apple-darwin"', cask)
+        self.assertIn('Lunaris-desktop-#{version}-#{arch}.dmg', cask)
+        self.assertIn(f'sha256 arm: "{hashes["Lunaris-desktop-0.0.10-aarch64-apple-darwin.dmg"]}"', cask)
+        self.assertIn(f'intel: "{hashes["Lunaris-desktop-0.0.10-x86_64-apple-darwin.dmg"]}"', cask)
+        self.release()
+        self.assertEqual(cli, self.read(UPDATER.FORMULA))
+        self.assertEqual(cask, self.read(UPDATER.CASK))
+
+    def test_mixed_signing_and_legacy_universal(self):
+        self.release(adhoc=True)
+        cask = self.read(UPDATER.CASK)
+        self.assertIn('intel: "x86_64-apple-darwin-adhoc"', cask)
+        self.assertIn("Some downloads use ad-hoc code signing.", cask)
+        self.release("0.0.11", arm=False, intel=False, universal=True)
+        cask = self.read(UPDATER.CASK)
+        self.assertIn("Lunaris-desktop-#{version}-universal.dmg", cask)
+        self.assertNotIn("caveats", cask)
+        self.assertNotIn("arch arm", cask)
+
+    def test_missing_native_asset_never_writes(self):
+        with self.assertRaisesRegex(ValueError, "Missing release asset"):
+            self.release(intel=False, universal=True)
+        self.assert_unchanged()
+
+    def test_bad_checksum_never_writes(self):
+        with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
+            self.release(corrupt="Lunaris-desktop-0.0.10-x86_64-apple-darwin.dmg")
+        self.assert_unchanged()
+
+    def test_refuses_downgrade(self):
+        with self.assertRaisesRegex(ValueError, "Refusing downgrade"):
+            self.release("0.0.8")
+        self.assert_unchanged()
+
+    def test_reject_unpublished_or_invalid_releases(self):
+        for change in ({"isDraft": True}, {"isPrerelease": True}, {"tagName": "v0.0.10-rc.1"}):
+            release = {"tagName": "v0.0.10", "isDraft": False, "isPrerelease": False, "assets": [], **change}
+            with self.subTest(change=change), patch.object(UPDATER, "gh", return_value=json.dumps(release)):
+                with self.assertRaises(ValueError):
+                    UPDATER.update(root=self.root)
+            self.assert_unchanged()
+
+    def assert_unchanged(self):
+        self.assertEqual(self.before, {name: self.read(name) for name in self.before})
 
 
 if __name__ == "__main__":
